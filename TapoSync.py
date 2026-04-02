@@ -38,13 +38,24 @@ from PyQt6.QtGui import QPalette, QColor, QIcon
 from tapo import ApiClient
 
 
-CONFIG_FILE = "tapo_devices.json"
 DEVICE_TYPES = ["L920", "L930", "L530", "L535", "L630", "Generic"]
 MIN_SAT = 1
 MIN_BRIGHTNESS = 8
 
+
+def _runtime_path(filename):
+    """Resolve a file path next to the executable (or script during dev)."""
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, filename)
+
+
+CONFIG_FILE = _runtime_path("tapo_devices.json")
+
 # Initial load of .env if present
-load_dotenv()
+load_dotenv(_runtime_path(".env"))
 
 
 # -----------------------------
@@ -89,13 +100,14 @@ def get_credentials():
 def write_env_file(email, password):
     """Write .env file and update environment variables."""
     content = f"TAPO_USERNAME={email}\nTAPO_PASSWORD={password}\n"
-    with open(".env", "w", encoding="utf-8") as f:
+    env_path = _runtime_path(".env")
+    with open(env_path, "w", encoding="utf-8") as f:
         f.write(content)
 
     # Reload into process environment
     os.environ["TAPO_USERNAME"] = email
     os.environ["TAPO_PASSWORD"] = password
-    load_dotenv(override=True)
+    load_dotenv(env_path, override=True)
 
 
 def credentials_exist():
@@ -256,7 +268,7 @@ class AmbilightController(QObject):
 
     async def _run(self, config, stop_event):
         # Reload env in case it changed
-        load_dotenv(override=True)
+        load_dotenv(_runtime_path(".env"), override=True)
         email, password = get_credentials()
         if not email or not password:
             msg = "Missing Tapo credentials. Open “Credentials” and add your Tapo account."
@@ -681,14 +693,20 @@ class TrayIcon(QSystemTrayIcon):
 # Entry + Icon Loader
 # -----------------------------
 
+def _asset_base():
+    """Return the base directory for bundled assets (handles PyInstaller frozen exe)."""
+    if getattr(sys, "frozen", False):
+        return sys._MEIPASS
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def load_app_icon():
     """
     Load assets/icon.ico relative to this file, if it exists.
     Returns QIcon or None.
     """
     try:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        icon_path = os.path.join(base_dir, "assets", "icon.ico")
+        icon_path = os.path.join(_asset_base(), "assets", "icon.ico")
         if os.path.exists(icon_path):
             return QIcon(icon_path)
     except Exception:
