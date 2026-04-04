@@ -27,18 +27,21 @@ import numpy as np
 import mss
 from dotenv import load_dotenv
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRectF
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLineEdit, QComboBox, QLabel, QMessageBox,
     QSystemTrayIcon, QMenu, QStyle, QDialog, QFormLayout
 )
-from PyQt6.QtGui import QPalette, QColor, QIcon
+from PyQt6.QtGui import QPalette, QColor, QIcon, QPainter, QPen, QBrush
 
 from tapo import ApiClient
+from tapo.requests import SegmentEffect, SegmentEffectType
 
 
 DEVICE_TYPES = ["L920", "L930", "L530", "L535", "L630", "Generic"]
+ZONE_DEVICE_TYPES = {"L920", "L930"}
+STRIP_SEGMENTS = {"L920": 50, "L930": 50}  # Total addressable segments per model
 MIN_SAT = 1
 MIN_BRIGHTNESS = 8
 
@@ -79,7 +82,18 @@ def load_config():
                 typ = d.get("type", "Generic")
                 if typ not in DEVICE_TYPES:
                     typ = "Generic"
-                cleaned.append({"ip": ip, "type": typ})
+                mappings = d.get("mappings", [])
+                if not mappings and typ in ZONE_DEVICE_TYPES:
+                    # Backward compat: convert old zones/position format
+                    position = d.get("position", "bottom")
+                    if position not in ("top", "bottom", "left", "right"):
+                        position = "bottom"
+                    total = STRIP_SEGMENTS.get(typ, 50)
+                    mappings = [{"start": 0, "end": total - 1, "edge": position}]
+                edge = d.get("edge", "all")
+                if edge not in ("all", "bottom", "top", "left", "right"):
+                    edge = "all"
+                cleaned.append({"ip": ip, "type": typ, "mappings": mappings, "edge": edge})
         return cleaned
     except Exception:
         return []
@@ -186,12 +200,495 @@ def ensure_credentials(parent=None):
 
 
 # -----------------------------
+# Zone Mapping UI
+# -----------------------------
+
+EDGES = ("bottom", "top", "left", "right")
+EDGE_RGB = {
+    "bottom": (80, 140, 255),
+    "top": (255, 130, 80),
+    "left": (255, 220, 80),
+    "right": (80, 220, 130),
+}
+# HSV approximations for device preview (hue, sat, val)
+EDGE_HSV = {"bottom": (220, 80, 80), "top": (25, 80, 80), "left": (50, 80, 80), "right": (150, 80, 80)}
+
+
+class StripSelectWidget(QWidget):
+    """Clickable visual strip. Click/drag to select ranges, click assigned to deselect."""
+
+    selectionChanged = pyqtSignal()  # emitted when selection or assignments change
+
+    def __init__(self, total=50, parent=None):
+        super().__init__(parent)
+        self._total = total
+        self._assignments = {}  # seg_index -> edge name
+        self._selected = set()  # currently selected segment indices
+        self._drag_mode = None  # "select" or "deselect"
+        self._hover = -1
+        self.setMinimumHeight(56)
+        self.setFixedHeight(56)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_assignments(self, assignments):
+        self._assignments = dict(assignments)
+        self.update()
+
+    def get_selected(self):
+        return sorted(self._selected)
+
+    def clear_selection(self):
+        self._selected.clear()
+        self.update()
+
+    def _seg_at(self, x):
+        margin = 4
+        seg_w = (self.width() - 2 * margin) / self._total
+        idx = int((x - margin) / seg_w)
+        return max(0, min(self._total - 1, idx))
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        margin = 4
+        bar_w = self.width() - 2 * margin
+        bar_h = self.height() - 16
+        seg_w = bar_w / self._total
+
+        for i in range(self._total):
+            x = margin + i * seg_w
+            edge = self._assignments.get(i)
+            in_sel = i in self._selected
+
+            if in_sel:
+                color = QColor(220, 230, 255)
+                pen = QPen(QColor(255, 255, 255, 230), 1.5)
+            elif edge:
+                r, g, b = EDGE_RGB.get(edge, (80, 80, 80))
+                color = QColor(r, g, b)
+                pen = QPen(QColor(0, 0, 0, 50), 0.5)
+            else:
+                color = QColor(45, 50, 65)
+                pen = QPen(QColor(0, 0, 0, 30), 0.5)
+
+            if i == self._hover and not in_sel:
+                color = color.lighter(130)
+
+            p.setPen(pen)
+            p.setBrush(QBrush(color))
+            p.drawRoundedRect(QRectF(x, 4, seg_w - 1, bar_h), 2, 2)
+
+        # Hover index label
+        if 0 <= self._hover < self._total:
+            p.setPen(QColor(200, 200, 255, 180))
+            font = p.font()
+            font.setPointSize(7)
+            p.setFont(font)
+            hx = margin + self._hover * seg_w
+            edge = self._assignments.get(self._hover)
+            label = f"{self._hover}"
+            if edge:
+                label += f" ({edge})"
+            p.drawText(int(hx), int(4 + bar_h + 11), label)
+
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            seg = self._seg_at(event.position().x())
+            if seg in self._selected:
+                self._drag_mode = "deselect"
+                self._selected.discard(seg)
+            else:
+                self._drag_mode = "select"
+                self._selected.add(seg)
+            self.update()
+            self.selectionChanged.emit()
+
+    def mouseMoveEvent(self, event):
+        seg = self._seg_at(event.position().x())
+        self._hover = seg
+        if event.buttons() & Qt.MouseButton.LeftButton and self._drag_mode:
+            if self._drag_mode == "select":
+                self._selected.add(seg)
+            else:
+                self._selected.discard(seg)
+            self.selectionChanged.emit()
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_mode = None
+
+    def leaveEvent(self, event):
+        self._hover = -1
+        self.update()
+
+
+class MonitorPreviewWidget(QWidget):
+    """Shows monitor outline with assigned segments on edges."""
+
+    def __init__(self, total=50, parent=None):
+        super().__init__(parent)
+        self._total = total
+        self._assignments = {}
+        self.setMinimumSize(280, 170)
+        self.setFixedHeight(170)
+
+    def set_assignments(self, assignments):
+        self._assignments = dict(assignments)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        margin = 28
+        strip_t = 8
+        mon = QRectF(margin, margin, self.width() - 2 * margin, self.height() - 2 * margin)
+
+        # Monitor
+        p.setPen(QPen(QColor(200, 200, 255, 100), 1))
+        p.setBrush(QBrush(QColor(20, 24, 40, 80)))
+        p.drawRoundedRect(mon, 6, 6)
+
+        p.setPen(QColor(200, 200, 255, 50))
+        font = p.font()
+        font.setPointSize(8)
+        p.setFont(font)
+        p.drawText(mon, Qt.AlignmentFlag.AlignCenter, "Screen")
+
+        # Group segments by edge and find contiguous runs
+        edge_segs = {e: [] for e in EDGES}
+        for s, e in sorted(self._assignments.items()):
+            edge_segs[e].append(s)
+
+        for edge, segs in edge_segs.items():
+            if not segs:
+                continue
+            r, g, b = EDGE_RGB.get(edge, (80, 80, 80))
+            color = QColor(r, g, b)
+            total_on_edge = len(segs)
+
+            for idx, _ in enumerate(segs):
+                f0 = idx / total_on_edge
+                f1 = (idx + 1) / total_on_edge
+                p.setPen(QPen(QColor(0, 0, 0, 40), 0.5))
+                p.setBrush(QBrush(color.lighter(100 + (idx % 2) * 12)))
+
+                if edge == "bottom":
+                    p.drawRect(QRectF(mon.left() + f0 * mon.width(), mon.bottom(), (f1 - f0) * mon.width(), strip_t))
+                elif edge == "top":
+                    p.drawRect(QRectF(mon.left() + f0 * mon.width(), mon.top() - strip_t, (f1 - f0) * mon.width(), strip_t))
+                elif edge == "right":
+                    p.drawRect(QRectF(mon.right(), mon.top() + f0 * mon.height(), strip_t, (f1 - f0) * mon.height()))
+                elif edge == "left":
+                    p.drawRect(QRectF(mon.left() - strip_t, mon.top() + f0 * mon.height(), strip_t, (f1 - f0) * mon.height()))
+
+        # Edge labels
+        p.setPen(QColor(200, 200, 255, 120))
+        font.setPointSize(7)
+        p.setFont(font)
+        cx, cy = int(mon.center().x()), int(mon.center().y())
+        p.drawText(cx - 16, int(mon.top() - strip_t - 2), "Top")
+        p.drawText(cx - 16, int(mon.bottom() + strip_t + 12), "Bottom")
+        p.drawText(int(mon.left() - strip_t - 20), cy + 4, "Left")
+        p.drawText(int(mon.right() + strip_t + 3), cy + 4, "Right")
+
+        p.end()
+
+
+class ZoneMappingDialog(QDialog):
+    """Interactive dialog: click segments on a visual strip, light them up IRL,
+    then assign the selection to a screen edge."""
+
+    def __init__(self, ip, device_type, mappings=None, total_segments=50, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Map Strip Zones")
+        self.setMinimumWidth(520)
+        self._total = total_segments
+        self._assignments = {}  # seg_index -> edge
+
+        # Load existing mappings
+        self._directions = {}  # (edge, start_seg) → bool (True = reversed)
+        for m in (mappings or []):
+            for s in range(m.get("start", 0), m.get("end", 0) + 1):
+                self._assignments[s] = m.get("edge", "bottom")
+            if m.get("reverse"):
+                self._directions[(m["edge"], m["start"])] = True
+
+        # Background event loop for device commands
+        self._loop = asyncio.new_event_loop()
+        self._loop_thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self._loop_thread.start()
+        self._dev = None
+
+        # --- UI ---
+        layout = QVBoxLayout()
+
+        self._status = QLabel("Connecting to device for live preview...")
+        self._status.setStyleSheet("opacity: 0.7;")
+        layout.addWidget(self._status)
+
+        self._monitor = MonitorPreviewWidget(total_segments)
+        layout.addWidget(self._monitor)
+
+        strip_label = QLabel("Click & drag to select segments (they light up on the real strip):")
+        strip_label.setWordWrap(True)
+        layout.addWidget(strip_label)
+
+        self._strip = StripSelectWidget(total_segments)
+        self._strip.set_assignments(self._assignments)
+        self._strip.selectionChanged.connect(self._on_selection_changed)
+        layout.addWidget(self._strip)
+
+        # Assign buttons
+        edge_row = QHBoxLayout()
+        edge_row.addWidget(QLabel("Assign to:"))
+        for edge in EDGES:
+            btn = QPushButton(edge.capitalize())
+            r, g, b = EDGE_RGB[edge]
+            btn.setStyleSheet(f"background-color: rgba({r},{g},{b},200); color: white; font-weight: bold;")
+            btn.clicked.connect(lambda _, e=edge: self._assign_edge(e))
+            edge_row.addWidget(btn)
+        clear_btn = QPushButton("Clear")
+        clear_btn.clicked.connect(self._clear_selected)
+        edge_row.addWidget(clear_btn)
+        layout.addLayout(edge_row)
+
+        self._summary = QLabel()
+        self._summary.setWordWrap(True)
+        self._summary.setStyleSheet("opacity: 0.8; font-size: 11px;")
+        layout.addWidget(self._summary)
+
+        self._dir_layout = QVBoxLayout()
+        layout.addLayout(self._dir_layout)
+
+        view_btn = QPushButton("View All Mappings on Strip")
+        view_btn.clicked.connect(self._preview_all)
+        layout.addWidget(view_btn)
+
+        # Global reverse toggle
+        rev_all_btn = QPushButton("Reverse Entire Strip Direction")
+        rev_all_btn.clicked.connect(self._reverse_all)
+        layout.addWidget(rev_all_btn)
+
+        btns = QHBoxLayout()
+        ok_btn = QPushButton("OK")
+        ok_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(ok_btn)
+        btns.addWidget(cancel_btn)
+        layout.addLayout(btns)
+
+        self.setLayout(layout)
+        self._refresh_ui()
+
+        # Connect to device
+        self._connect_device(ip, device_type)
+
+    def _connect_device(self, ip, device_type):
+        async def _do():
+            email, password = get_credentials()
+            client = ApiClient(email, password)
+            if device_type == "L920":
+                self._dev = await client.l920(ip)
+            elif device_type == "L930":
+                self._dev = await client.l930(ip)
+            if self._dev:
+                await self._dev.on()
+
+        def _done(future):
+            try:
+                future.result()
+                QTimer.singleShot(0, lambda: self._status.setText(
+                    "Connected! Select segments and assign to edges."))
+                QTimer.singleShot(0, self._all_off)
+            except Exception as e:
+                QTimer.singleShot(0, lambda: self._status.setText(
+                    f"Live preview unavailable ({e}). You can still map visually."))
+
+        f = asyncio.run_coroutine_threadsafe(_do(), self._loop)
+        f.add_done_callback(_done)
+
+    def _send_strip(self, states):
+        """Send a full-strip segment effect (50 states, one per segment)."""
+        if not self._dev:
+            return
+        NONE_TYPE = getattr(SegmentEffectType, "None")
+
+        async def _send():
+            seg_ends = list(range(self._total))
+            effect = SegmentEffect(
+                name="Preview", type=NONE_TYPE, is_custom=True,
+                enabled=True, brightness=100, display_colors=states[:4],
+            ).with_segments(seg_ends).with_states(states)
+            await self._dev.set_segment_effect(effect)
+
+        asyncio.run_coroutine_threadsafe(_send(), self._loop)
+
+    def _all_off(self):
+        """Turn all segments off."""
+        self._send_strip([(0, 1, 1, 0)] * self._total)
+
+    def _on_selection_changed(self):
+        selected = self._strip.get_selected()
+        if not self._dev:
+            return
+        if selected:
+            self._preview_highlight(selected)
+        else:
+            self._all_off()
+
+    def _preview_highlight(self, selected):
+        """Light up selected segments white, everything else off."""
+        sel_set = set(selected)
+        states = []
+        for i in range(self._total):
+            if i in sel_set:
+                states.append((0, 1, 100, 0))  # Bright white
+            else:
+                states.append((0, 1, 1, 0))  # Off
+        self._send_strip(states)
+
+    def _preview_all(self):
+        """Show all assigned edges with their colors on the real strip."""
+        states = []
+        for i in range(self._total):
+            edge = self._assignments.get(i)
+            if edge:
+                h, s, v = EDGE_HSV.get(edge, (0, 0, 10))
+                states.append((h, s, v, 0))
+            else:
+                states.append((0, 1, 1, 0))
+        self._send_strip(states)
+
+    def _assign_edge(self, edge):
+        selected = self._strip.get_selected()
+        if not selected:
+            return
+        for s in selected:
+            self._assignments[s] = edge
+        self._strip.set_assignments(self._assignments)
+        self._strip.clear_selection()
+        self._refresh_ui()
+        self._all_off()
+
+    def _clear_selected(self):
+        selected = self._strip.get_selected()
+        if not selected:
+            return
+        for s in selected:
+            self._assignments.pop(s, None)
+        self._strip.set_assignments(self._assignments)
+        self._strip.clear_selection()
+        self._refresh_ui()
+        self._all_off()
+
+    def _reverse_all(self):
+        """Toggle reverse on every group."""
+        groups = self._get_groups()
+        for edge, start, end in groups:
+            if start == end:
+                continue
+            cur = self._directions.get((edge, start), False)
+            self._directions[(edge, start)] = not cur
+        self._refresh_ui()
+
+    def _get_groups(self):
+        """Get contiguous segment groups: list of (edge, start, end)."""
+        groups = []
+        for edge in EDGES:
+            segs = sorted(s for s, e in self._assignments.items() if e == edge)
+            if not segs:
+                continue
+            start = prev = segs[0]
+            for s in segs[1:]:
+                if s == prev + 1:
+                    prev = s
+                else:
+                    groups.append((edge, start, prev))
+                    start = prev = s
+            groups.append((edge, start, prev))
+        return groups
+
+    def _refresh_ui(self):
+        self._monitor.set_assignments(self._assignments)
+        groups = self._get_groups()
+
+        # Summary text
+        parts = []
+        for edge, start, end in groups:
+            rng = f"{start}-{end}" if start != end else f"{start}"
+            parts.append(f"{edge.capitalize()}: seg {rng}")
+        self._summary.setText("\n".join(parts) if parts else "No segments mapped yet")
+
+        # Clear old direction buttons
+        while self._dir_layout.count():
+            item = self._dir_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        # Add direction toggle per group
+        for edge, start, end in groups:
+            if start == end:
+                continue  # single segment, no direction needed
+            row = QHBoxLayout()
+            is_horiz = edge in ("top", "bottom")
+            rev = self._directions.get((edge, start), False)
+
+            if is_horiz:
+                fwd_label = f"Seg {start}→{end}:  Screen Left → Right"
+                rev_label = f"Seg {start}→{end}:  Screen Right → Left"
+            else:
+                fwd_label = f"Seg {start}→{end}:  Screen Top → Bottom"
+                rev_label = f"Seg {start}→{end}:  Screen Bottom → Top"
+
+            label = QLabel(rev_label if rev else fwd_label)
+            label.setStyleSheet("font-size: 11px;")
+            btn = QPushButton("Flip")
+            btn.setFixedWidth(50)
+
+            def _flip(_, e=edge, s=start, lbl=label, fl=fwd_label, rl=rev_label):
+                cur = self._directions.get((e, s), False)
+                self._directions[(e, s)] = not cur
+                lbl.setText(rl if not cur else fl)
+
+            btn.clicked.connect(_flip)
+            row.addWidget(label)
+            row.addWidget(btn)
+            container = QWidget()
+            container.setLayout(row)
+            self._dir_layout.addWidget(container)
+
+    def get_mappings(self):
+        if not self._assignments:
+            return []
+        mappings = []
+        for edge, start, end in self._get_groups():
+            m = {"start": start, "end": end, "edge": edge}
+            if self._directions.get((edge, start), False):
+                m["reverse"] = True
+            mappings.append(m)
+        return sorted(mappings, key=lambda m: m["start"])
+
+    def done(self, result):
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        super().done(result)
+
+
+# -----------------------------
 # Device Row Widget
 # -----------------------------
 
 class DeviceRow(QWidget):
-    def __init__(self, ip="", model="Generic", parent=None):
+    def __init__(self, ip="", model="Generic", mappings=None, edge="all", parent=None):
         super().__init__(parent)
+
+        self._mappings = mappings or []
+        self._edge = edge
 
         ip = str(ip)
         layout = QHBoxLayout()
@@ -208,19 +705,56 @@ class DeviceRow(QWidget):
         else:
             self.type_box.setCurrentText("Generic")
 
+        self.map_btn = QPushButton("Map Zones")
+        self.map_btn.setToolTip("Map strip segments to screen edges")
+        self.map_btn.clicked.connect(self._open_mapping_dialog)
+
+        self.edge_box = QComboBox()
+        self.edge_box.addItems(["All", "Bottom", "Top", "Left", "Right"])
+        edge_idx = {"all": 0, "bottom": 1, "top": 2, "left": 3, "right": 4}.get(edge, 0)
+        self.edge_box.setCurrentIndex(edge_idx)
+        self.edge_box.setToolTip("Screen edge this bulb samples color from")
+
         self.delete_btn = QPushButton("✕")
         self.delete_btn.setFixedWidth(32)
 
         layout.addWidget(self.ip_box)
         layout.addWidget(self.type_box)
+        layout.addWidget(self.map_btn)
+        layout.addWidget(self.edge_box)
         layout.addWidget(self.delete_btn)
         self.setLayout(layout)
 
+        self.type_box.currentTextChanged.connect(self._update_controls)
+        self._update_controls()
+
+    def _update_controls(self):
+        is_strip = self.type_box.currentText() in ZONE_DEVICE_TYPES
+        self.map_btn.setVisible(is_strip)
+        self.edge_box.setVisible(not is_strip)
+        if is_strip:
+            self._edge = "all"
+        else:
+            self._mappings = []
+
+    def _open_mapping_dialog(self):
+        ip = self.ip_box.text().strip()
+        device_type = self.type_box.currentText()
+        total = STRIP_SEGMENTS.get(device_type, 50)
+        dlg = ZoneMappingDialog(ip, device_type, self._mappings, total, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._mappings = dlg.get_mappings()
+
     def get_data(self):
-        return {
+        data = {
             "ip": self.ip_box.text().strip(),
-            "type": self.type_box.currentText()
+            "type": self.type_box.currentText(),
         }
+        if self._mappings:
+            data["mappings"] = self._mappings
+        edge = ["all", "bottom", "top", "left", "right"][self.edge_box.currentIndex()]
+        data["edge"] = edge
+        return data
 
 
 # -----------------------------
@@ -289,6 +823,7 @@ class AmbilightController(QObject):
         for d in config:
             ip = d.get("ip", "")
             typ = d.get("type", "Generic")
+            mappings = d.get("mappings", [])
             if not ip:
                 continue
 
@@ -307,8 +842,18 @@ class AmbilightController(QObject):
                     dev = await client.generic(ip)
 
                 await dev.on()
-                devices.append(dev)
-                print(f"Connected: {ip} ({typ})")
+                total_segments = STRIP_SEGMENTS.get(typ, 0)
+                bulb_edge = d.get("edge", "all")
+                devices.append({
+                    "dev": dev, "type": typ,
+                    "mappings": mappings, "total_segments": total_segments,
+                    "edge": bulb_edge,
+                })
+                if mappings:
+                    n_mapped = sum(m.get("end", 0) - m.get("start", 0) + 1 for m in mappings)
+                    print(f"Connected: {ip} ({typ}, {n_mapped} mapped segments)")
+                else:
+                    print(f"Connected: {ip} ({typ}, edge={bulb_edge})")
 
             except Exception as e:
                 print(f"Failed to connect {ip} ({typ}): {e}")
@@ -340,29 +885,217 @@ class AmbilightController(QObject):
         consecutive_failures = 0
         FAILURE_LIMIT = 300  # ~0.3s at 1ms sleep; adjust if needed
 
+        NONE_TYPE = getattr(SegmentEffectType, "None")
+        # Precompute per-segment sampling plan
+        # Each group: (edge, seg_list, reverse)
+        # Each segment gets its own screen slice from the edge
+        strip_plans = {}
+        for entry in devices:
+            mappings = entry.get("mappings", [])
+            total_seg = entry.get("total_segments", 50)
+            if not mappings or entry["type"] not in ZONE_DEVICE_TYPES:
+                continue
+            groups = []
+            for m in mappings:
+                start, end = m.get("start", 0), m.get("end", 0)
+                edge = m.get("edge", "bottom")
+                reverse = m.get("reverse", False)
+                segs = list(range(start, end + 1))
+                if segs:
+                    groups.append((edge, segs, reverse))
+            strip_plans[id(entry)] = groups
+
+
         try:
             while not stop_event.is_set():
                 frame = sct.grab(monitor)
 
                 img = np.frombuffer(frame.bgra, dtype=np.uint8).reshape(frame.height, frame.width, 4)
                 rgb = img[..., :3][:, :, ::-1]
-                small = rgb[::40, ::40]
+                img_h, img_w = rgb.shape[:2]
+                # 10% edge borders - wide enough to catch real content
+                edge_px = max(1, int(img_h * 0.10))
+                edge_pw = max(1, int(img_w * 0.10))
 
-                r, g, b = small.mean(axis=(0, 1)).astype(int)
-                h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+                # Top/bottom span full width, left/right span full height.
+                # Corners naturally belong to whichever edge the user mapped them to.
+                edge_borders = {
+                    "bottom": rgb[img_h - edge_px:, :],
+                    "top":    rgb[:edge_px, :],
+                    "left":   rgb[:, :edge_pw],
+                    "right":  rgb[:, img_w - edge_pw:],
+                }
 
-                hue = int(h * 360)
-                sat = max(MIN_SAT, int(s * 100))
-                bri = max(MIN_BRIGHTNESS, int(v * 100))
+                # Downsample edge borders (16x) for speed
+                DARK_THRESH = 40
+                edge_down = {}
+                for ename, border in edge_borders.items():
+                    edge_down[ename] = border[::16, ::16]
 
-                any_success = False
-                for dev in devices:
-                    try:
-                        await dev.set_hue_saturation(hue=hue, saturation=sat)
-                        await dev.set_brightness(bri)
-                        any_success = True
-                    except Exception:
-                        pass
+                def _seg_color(pixels):
+                    """Dominant color via vectorized HSV, circular hue median.
+                    Returns color only if bright pixels occupy >15% of the area."""
+                    if len(pixels) == 0:
+                        return None
+                    brightness = pixels.max(axis=1)
+                    mask = brightness > DARK_THRESH
+                    bright_frac = mask.sum() / len(pixels)
+                    if bright_frac < 0.15:
+                        return None
+                    bright = pixels[mask] / 255.0
+                    # Vectorized RGB → HSV
+                    maxc = bright.max(axis=1)
+                    minc = bright.min(axis=1)
+                    delta = maxc - minc
+                    v = maxc
+                    s = np.where(maxc > 0, delta / maxc, 0)
+
+                    # Only use pixels with real color (chroma > 0.05)
+                    # Gray/white pixels get random hues from float noise
+                    colorful = delta > 0.05
+                    if colorful.sum() < 3:
+                        # No colorful pixels - return white/gray based on brightness
+                        med_v = float(np.median(v))
+                        return 0, 1, med_v * 100
+
+                    # Hue only from colorful pixels
+                    r, g, b = bright[:, 0], bright[:, 1], bright[:, 2]
+                    h = np.zeros_like(maxc)
+                    mask_r = (maxc == r) & colorful
+                    mask_g = (maxc == g) & colorful & ~mask_r
+                    mask_b = colorful & ~mask_r & ~mask_g
+                    h[mask_r] = ((g[mask_r] - b[mask_r]) / delta[mask_r]) % 6
+                    h[mask_g] = (b[mask_g] - r[mask_g]) / delta[mask_g] + 2
+                    h[mask_b] = (r[mask_b] - g[mask_b]) / delta[mask_b] + 4
+                    h = h / 6.0
+
+                    # Circular mean of hue from colorful pixels only
+                    h_colorful = h[colorful]
+                    hue_rad = h_colorful * 2 * np.pi
+                    med_h = (np.arctan2(np.sin(hue_rad).mean(), np.cos(hue_rad).mean()) / (2 * np.pi)) % 1.0
+                    med_s = float(np.median(s[colorful]))
+                    med_v = float(np.median(v))
+                    med_s = min(1.0, med_s * 1.4)
+                    return med_h * 360, med_s * 100, med_v * 100
+
+                # Per-edge overall HSV (for bulbs)
+                edge_hsv = {}
+                for edge_name, ds in edge_down.items():
+                    if ds.size == 0:
+                        edge_hsv[edge_name] = None
+                        continue
+                    flat = ds.reshape(-1, 3).astype(np.float32)
+                    edge_hsv[edge_name] = _seg_color(flat)
+
+                # Center color for bulbs on "all"
+                center = rgb[edge_px:img_h - edge_px, edge_pw:img_w - edge_pw]
+                cflt = center[::40, ::40].reshape(-1, 3).astype(np.float32)
+                center_color = _seg_color(cflt)
+                if center_color:
+                    hue, sat, bri = int(center_color[0]), int(center_color[1]), int(center_color[2])
+                else:
+                    hue, sat, bri = 0, MIN_SAT, MIN_BRIGHTNESS
+
+                # --- Build commands for all devices ---
+                coros = []
+                for entry in devices:
+                    dev = entry["dev"]
+                    total_seg = entry.get("total_segments", 50)
+                    groups = strip_plans.get(id(entry))
+
+                    if groups and entry["type"] in ZONE_DEVICE_TYPES:
+                        seg_color = {}
+                        for edge, seg_list, reverse in groups:
+                            ds = edge_down.get(edge)
+                            if ds is None or ds.size == 0:
+                                continue
+                            is_horiz = edge in ("top", "bottom")
+                            n = len(seg_list)
+                            edge_len = ds.shape[1] if is_horiz else ds.shape[0]
+
+                            for idx, seg_i in enumerate(seg_list):
+                                if reverse:
+                                    frac0 = (n - 1 - idx) / n
+                                    frac1 = (n - idx) / n
+                                else:
+                                    frac0 = idx / n
+                                    frac1 = (idx + 1) / n
+
+                                if is_horiz:
+                                    c0 = int(frac0 * edge_len)
+                                    c1 = max(c0 + 1, int(frac1 * edge_len))
+                                    sl = ds[:, c0:c1]
+                                else:
+                                    r0 = int(frac0 * edge_len)
+                                    r1 = max(r0 + 1, int(frac1 * edge_len))
+                                    sl = ds[r0:r1, :]
+
+                                flat = sl.reshape(-1, 3).astype(np.float32) if sl.size > 0 else np.empty((0, 3))
+                                color = _seg_color(flat)
+
+                                if color is None:
+                                    new_h, new_s, new_v = 0, 0, 0
+                                else:
+                                    new_h, new_s, new_v = color
+
+                                # No smoothing - display exactly what we detect
+                                if color is None:
+                                    seg_color[seg_i] = (0, 1, 1, 0)
+                                else:
+                                    seg_color[seg_i] = (int(new_h), max(1, int(new_s)), max(1, int(new_v)), 0)
+
+                        if seg_color:
+                            seg_ends = list(range(total_seg))
+                            all_hsva = [
+                                seg_color.get(s, (0, 1, 1, 0))
+                                for s in range(total_seg)
+                            ]
+                            effect = SegmentEffect(
+                                name="TapoSync",
+                                type=NONE_TYPE,
+                                is_custom=True,
+                                enabled=True,
+                                brightness=100,
+                                display_colors=all_hsva[:4],
+                            ).with_segments(seg_ends).with_states(all_hsva)
+                            coros.append(dev.set_segment_effect(effect))
+                    else:
+                        # Bulb: use configured edge or global average
+                        bulb_edge = entry.get("edge", "all")
+                        bulb_color = edge_hsv.get(bulb_edge) if bulb_edge != "all" else None
+                        if bulb_color:
+                            b_hue = int(bulb_color[0])
+                            b_sat = max(MIN_SAT, int(bulb_color[1]))
+                            b_bri = max(MIN_BRIGHTNESS, int(bulb_color[2]))
+                        else:
+                            b_hue, b_sat, b_bri = hue, sat, bri
+
+                        # Single combined call: hue + saturation + brightness
+                        coros.append(
+                            dev.set().hue_saturation(b_hue, b_sat).brightness(b_bri).send(dev)
+                        )
+
+                # --- Send to all devices in parallel ---
+                if coros:
+                    results = await asyncio.gather(*coros, return_exceptions=True)
+                    any_success = any(not isinstance(r, Exception) for r in results)
+                    needs_refresh = False
+                    for r in results:
+                        if isinstance(r, Exception):
+                            err_str = str(r)
+                            if "SessionTimeout" in err_str or "403" in err_str:
+                                needs_refresh = True
+                            else:
+                                print(f"Device error: {r}")
+                    if needs_refresh:
+                        for entry in devices:
+                            try:
+                                await entry["dev"].refresh_session()
+                            except Exception:
+                                pass
+                        any_success = True  # don't count refresh frames as failures
+                else:
+                    any_success = False
 
                 if any_success:
                     consecutive_failures = 0
@@ -381,12 +1114,12 @@ class AmbilightController(QObject):
                     self.status_message.emit(msg, True)
                     break
 
-                await asyncio.sleep(0.001)
+                await asyncio.sleep(0.01)  # ~100 fps cap, device is the bottleneck
 
         finally:
-            for dev in devices:
+            for entry in devices:
                 try:
-                    await dev.off()
+                    await entry["dev"].off()
                 except Exception:
                     pass
 
@@ -441,7 +1174,7 @@ class MainWindow(QWidget):
         config = load_config()
         if config:
             for d in config:
-                self.add_row(d.get("ip", ""), d.get("type", "Generic"))
+                self.add_row(d.get("ip", ""), d.get("type", "Generic"), d.get("mappings"), d.get("edge", "all"))
         else:
             self.add_row()
 
@@ -504,7 +1237,7 @@ class MainWindow(QWidget):
                 background-color: transparent;
                 color: white;
             }
-            QLineEdit, QComboBox {
+            QLineEdit, QComboBox, QSpinBox {
                 background-color: rgba(30, 34, 60, 170);
                 border: 1px solid rgba(200, 200, 255, 110);
                 padding: 6px;
@@ -563,8 +1296,8 @@ class MainWindow(QWidget):
         except Exception as e:
             print("Blur not applied:", e)
 
-    def add_row(self, ip="", type_name="Generic"):
-        row = DeviceRow(ip, type_name)
+    def add_row(self, ip="", type_name="Generic", mappings=None, edge="all"):
+        row = DeviceRow(ip, type_name, mappings, edge)
         row.delete_btn.clicked.connect(lambda _, r=row: self.remove_row(r))
         self.rows.addWidget(row)
 

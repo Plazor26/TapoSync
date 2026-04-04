@@ -78,7 +78,7 @@ target/
 
 # Jupyter Notebook
 .ipynb_checkpoints
-
+tapo_devices.json
 # IPython
 profile_default/
 ipython_config.py
