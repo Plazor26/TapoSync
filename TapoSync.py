@@ -67,11 +67,17 @@ load_dotenv(_runtime_path(".env"))
 
 def load_config():
     if not os.path.exists(CONFIG_FILE):
-        return []
+        return [], 0
 
     try:
         with open(CONFIG_FILE, "r") as f:
             data = json.load(f)
+
+        # Support both old list format and new object format
+        monitor_index = 0
+        if isinstance(data, dict):
+            monitor_index = data.get("monitor", 0)
+            data = data.get("devices", [])
 
         cleaned = []
         if isinstance(data, list):
@@ -94,14 +100,14 @@ def load_config():
                 if edge not in ("all", "bottom", "top", "left", "right"):
                     edge = "all"
                 cleaned.append({"ip": ip, "type": typ, "mappings": mappings, "edge": edge})
-        return cleaned
+        return cleaned, monitor_index
     except Exception:
-        return []
+        return [], 0
 
 
-def save_config(devices):
+def save_config(devices, monitor_index=0):
     with open(CONFIG_FILE, "w") as f:
-        json.dump(devices, f, indent=4)
+        json.dump({"monitor": monitor_index, "devices": devices}, f, indent=4)
 
 
 def get_credentials():
@@ -771,7 +777,7 @@ class AmbilightController(QObject):
         self.thread = None
         self.stop_event = None
 
-    def start(self, config):
+    def start(self, config, monitor_index=0):
         # Stop previous run if active
         if self.thread and self.thread.is_alive():
             self.stop(join=True)
@@ -783,7 +789,7 @@ class AmbilightController(QObject):
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._worker,
-            args=(config, self.stop_event),
+            args=(config, self.stop_event, monitor_index),
             daemon=True
         )
         self.thread.start()
@@ -800,7 +806,7 @@ class AmbilightController(QObject):
         self.status_message.emit("TapoSync stopped.", False)
         print("TapoSync stopped")
 
-    async def _run(self, config, stop_event):
+    async def _run(self, config, stop_event, monitor_index=0):
         # Reload env in case it changed
         load_dotenv(_runtime_path(".env"), override=True)
         email, password = get_credentials()
@@ -879,7 +885,12 @@ class AmbilightController(QObject):
             print(f" - {d.get('ip', '')} ({d.get('type', '')})")
 
         sct = mss.mss()
-        monitor = sct.monitors[0]
+        # monitors[0] is virtual (all combined), [1..n] are physical displays
+        phys_index = monitor_index + 1
+        if phys_index < len(sct.monitors):
+            monitor = sct.monitors[phys_index]
+        else:
+            monitor = sct.monitors[1]  # fallback to primary display
 
         # Track repeated failures (e.g. if Tapo app takes over or devices drop)
         consecutive_failures = 0
@@ -1123,9 +1134,9 @@ class AmbilightController(QObject):
                 except Exception:
                     pass
 
-    def _worker(self, config, stop_event):
+    def _worker(self, config, stop_event, monitor_index=0):
         try:
-            asyncio.run(self._run(config, stop_event))
+            asyncio.run(self._run(config, stop_event, monitor_index))
         finally:
             self.stopped.emit()
 
@@ -1168,10 +1179,22 @@ class MainWindow(QWidget):
         subtitle.setStyleSheet("opacity: 0.85;")
         layout.addWidget(subtitle)
 
+        # Monitor selector
+        monitor_row = QHBoxLayout()
+        monitor_label = QLabel("Display:")
+        monitor_label.setStyleSheet("font-weight: bold;")
+        self.monitor_box = QComboBox()
+        self._populate_monitors()
+        monitor_row.addWidget(monitor_label)
+        monitor_row.addWidget(self.monitor_box, 1)
+        layout.addLayout(monitor_row)
+
         self.rows = QVBoxLayout()
         layout.addLayout(self.rows)
 
-        config = load_config()
+        config, monitor_index = load_config()
+        if monitor_index < self.monitor_box.count():
+            self.monitor_box.setCurrentIndex(monitor_index)
         if config:
             for d in config:
                 self.add_row(d.get("ip", ""), d.get("type", "Generic"), d.get("mappings"), d.get("edge", "all"))
@@ -1296,6 +1319,16 @@ class MainWindow(QWidget):
         except Exception as e:
             print("Blur not applied:", e)
 
+    def _populate_monitors(self):
+        self.monitor_box.clear()
+        with mss.mss() as sct:
+            # sct.monitors[0] is the virtual screen (all combined)
+            # sct.monitors[1..n] are the individual physical monitors
+            for i, m in enumerate(sct.monitors[1:], start=1):
+                self.monitor_box.addItem(
+                    f"Display {i}  ({m['width']}x{m['height']})"
+                )
+
     def add_row(self, ip="", type_name="Generic", mappings=None, edge="all"):
         row = DeviceRow(ip, type_name, mappings, edge)
         row.delete_btn.clicked.connect(lambda _, r=row: self.remove_row(r))
@@ -1321,8 +1354,9 @@ class MainWindow(QWidget):
                 if d["ip"]:
                     data.append(d)
 
-        save_config(data)
-        self.controller.start(data)
+        monitor_index = self.monitor_box.currentIndex()
+        save_config(data, monitor_index)
+        self.controller.start(data, monitor_index)
 
     def quit_app(self):
         self.controller.stop(join=True)
@@ -1398,13 +1432,13 @@ class TrayIcon(QSystemTrayIcon):
             QMessageBox.warning(self.window, "Credentials required", "Please configure Tapo credentials first.")
             return
 
-        config = load_config()
+        config, monitor_index = load_config()
         if not config:
             QMessageBox.information(self.window, "No devices", "No devices configured. Open the control panel first.")
             self.open_window()
             return
 
-        self.controller.start(config)
+        self.controller.start(config, monitor_index)
 
     def stop_taposync(self):
         self.controller.stop()
